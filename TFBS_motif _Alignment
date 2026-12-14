@@ -1,0 +1,589 @@
+#TRANSCRIPTION FACTOR BINDING SITE MOTIF ALIGNMENT
+import math
+import re
+from itertools import combinations
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+import pandas as pd
+from scipy.stats import binom
+
+# ==============================================================================
+# USER INPUTS & SETTINGS — EDIT THIS SECTION
+# ==============================================================================
+
+# 1. Path to your input file (.transfac, .dat, .tf, .fasta, .fa, .csv, .tsv, .txt)
+#    Windows example: r"C:\Users\YourName\Documents\jaspar_motifs.transfac"
+#    Mac/Linux example: "/Users/YourName/Documents/matrix.dat"
+INPUT_FILE = r""
+
+# 2. Folder where output CSV files will be saved (created automatically if missing).
+OUTPUT_DIR = r""
+
+# 3. Minimum number of overlapping bases required to score an alignment.
+#    (Automatically capped at the shorter sequence length if a motif is shorter.)
+MIN_OVERLAP = 3
+
+# 4. Background DNA nucleotide frequencies (used to calculate random match probability).
+#    Set to None for uniform 25% A, C, G, T.
+#    Or provide genome-specific proportions, e.g.:
+#    BG_FREQS = {"A": 0.30, "T": 0.30, "C": 0.20, "G": 0.20}
+BG_FREQS: Optional[Dict[str, float]] = None
+
+# 5. How TRANSFAC count/frequency matrices (P0/PO) are converted to sequences:
+#    "iupac"  -> Cavener's rule (preserves degenerate positions like R, Y, S, W, N)
+#    "strict" -> Picks single highest-count base (A, C, G, or T) per position
+TRANSFAC_CONSENSUS_MODE = ""
+
+# ==============================================================================
+# CORE FUNCTIONS — NO NEED TO EDIT BELOW THIS LINE
+# ==============================================================================
+
+COMPLEMENT = str.maketrans(
+    "ACGTURYSWKMBDHVNacgturyswkmbdhvn",
+    "TGCAAYRSWMKVHDBNtgcaayrswmkvhdbn",
+)
+
+IUPAC_SETS: Dict[str, Set[str]] = {
+    "A": {"A"},
+    "C": {"C"},
+    "G": {"G"},
+    "T": {"T"},
+    "U": {"T"},
+    "R": {"A", "G"},
+    "Y": {"C", "T"},
+    "S": {"G", "C"},
+    "W": {"A", "T"},
+    "K": {"G", "T"},
+    "M": {"A", "C"},
+    "B": {"C", "G", "T"},
+    "D": {"A", "G", "T"},
+    "H": {"A", "C", "T"},
+    "V": {"A", "C", "G"},
+    "N": {"A", "C", "G", "T"},
+}
+
+TWO_BASE_IUPAC = {
+    frozenset({"A", "G"}): "R",
+    frozenset({"C", "T"}): "Y",
+    frozenset({"G", "C"}): "S",
+    frozenset({"A", "T"}): "W",
+    frozenset({"G", "T"}): "K",
+    frozenset({"A", "C"}): "M",
+}
+
+THREE_BASE_IUPAC = {
+    frozenset({"C", "G", "T"}): "B",
+    frozenset({"A", "G", "T"}): "D",
+    frozenset({"A", "C", "T"}): "H",
+    frozenset({"A", "C", "G"}): "V",
+}
+
+
+def reverse_complement(seq: str) -> str:
+    """Return the reverse complement of a DNA/IUPAC sequence."""
+    return seq.translate(COMPLEMENT)[::-1]
+
+
+def _add_unique_motif(motifs: Dict[str, str], name: str, seq: str) -> None:
+    """Store motif sequence while preventing duplicate names from overwriting data."""
+    clean_seq = seq.strip().upper().replace("U", "T")
+    if not clean_seq:
+        return
+    base_name = name.strip() or "Unnamed_Motif"
+    unique_name = base_name
+    counter = 2
+    while unique_name in motifs:
+        unique_name = f"{base_name}_{counter}"
+        counter += 1
+    if unique_name != base_name:
+        print(f"Warning: Duplicate motif name '{base_name}' renamed to '{unique_name}'.")
+    motifs[unique_name] = clean_seq
+
+
+def _pfm_row_to_base(counts: Dict[str, float], mode: str = "iupac") -> str:
+    """Convert a single {A, C, G, T} count/frequency row into a consensus symbol."""
+    total = sum(counts[b] for b in "ACGT")
+    if total <= 0:
+        return "N"
+
+    ranked = sorted("ACGT", key=lambda b: counts[b], reverse=True)
+    b1, b2, b3 = ranked[0], ranked[1], ranked[2]
+    f1 = counts[b1] / total
+    f2 = counts[b2] / total
+    f3 = counts[b3] / total
+
+    if mode == "strict":
+        # Strict single-base call (falls back to N if completely flat/tied for top)
+        if f1 == f2 and f1 <= 0.25:
+            return "N"
+        return b1
+
+    # Cavener's rule for IUPAC consensus
+    if f1 > 0.50 and f1 > 2.0 * f2:
+        return b1
+    if (f1 + f2) >= 0.75:
+        return TWO_BASE_IUPAC[frozenset({b1, b2})]
+    if (f1 + f2 + f3) >= 0.90:
+        return THREE_BASE_IUPAC[frozenset({b1, b2, b3})]
+    return "N"
+
+
+def _parse_transfac(path: Path, consensus_mode: str = "iupac") -> Dict[str, str]:
+    """
+    Parse a TRANSFAC format file containing matrix records (P0/PO) and/or
+    site sequence records (SQ).
+    """
+    motifs: Dict[str, str] = {}
+
+    record_id: Optional[str] = None
+    record_na: Optional[str] = None
+    record_ac: Optional[str] = None
+    col_order: Optional[List[str]] = None
+    in_matrix = False
+    matrix_seq: List[str] = []
+    sq_parts: List[str] = []
+
+    def finalize_record() -> None:
+        nonlocal record_id, record_na, record_ac, col_order, in_matrix, matrix_seq, sq_parts
+        name = record_id or record_na or record_ac
+        if name is not None:
+            if matrix_seq:
+                _add_unique_motif(motifs, name, "".join(matrix_seq))
+            elif sq_parts:
+                raw_sq = re.sub(r"[^ACGTURYSWKMBDHVNacgturyswkmbdhvn]", "", "".join(sq_parts))
+                if raw_sq:
+                    _add_unique_motif(motifs, name, raw_sq)
+
+        record_id = None
+        record_na = None
+        record_ac = None
+        col_order = None
+        in_matrix = False
+        matrix_seq = []
+        sq_parts = []
+
+    with open(path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            if line.startswith("//"):
+                finalize_record()
+                continue
+
+            parts = line.split()
+            tag = parts[0].upper()
+
+            if tag == "ID" and len(parts) >= 2:
+                record_id = " ".join(parts[1:])
+                in_matrix = False
+            elif tag == "NA" and len(parts) >= 2:
+                record_na = " ".join(parts[1:])
+                in_matrix = False
+            elif tag == "AC" and len(parts) >= 2:
+                record_ac = " ".join(parts[1:])
+                in_matrix = False
+            elif tag in {"P0", "PO"} and len(parts) >= 5:
+                # Header row specifying base columns, e.g. "P0  A  C  G  T"
+                col_order = [c.upper() for c in parts[1:5]]
+                in_matrix = True
+            elif tag == "SQ" and len(parts) >= 2:
+                sq_parts.append("".join(parts[1:]))
+                in_matrix = False
+            elif tag == "XX":
+                in_matrix = False
+            elif in_matrix and re.match(r"^\d+$", tag) and len(parts) >= 5:
+                # Numbered PFM row: "01  12  0  3  5  [optional_consensus]"
+                bases = col_order if col_order else ["A", "C", "G", "T"]
+                try:
+                    counts = {b: float(val) for b, val in zip(bases, parts[1:5])}
+                    matrix_seq.append(_pfm_row_to_base(counts, mode=consensus_mode))
+                except ValueError:
+                    in_matrix = False
+            else:
+                in_matrix = False
+
+    # Handle files without a trailing '//'
+    finalize_record()
+    return motifs
+
+
+def _is_transfac_content(path: Path) -> bool:
+    """Detect TRANSFAC format by scanning the first few non-empty lines."""
+    tags_seen = set()
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for _ in range(50):
+            line = f.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            tag = line.split()[0].upper()
+            if tag in {"VV", "AC", "ID", "NA", "P0", "PO", "XX", "//"}:
+                tags_seen.add(tag)
+            if {"P0", "PO"} & tags_seen or ("//" in tags_seen and ({"ID", "AC", "NA"} & tags_seen)):
+                return True
+    return False
+
+
+def load_binding_sites(
+    file_path: str, transfac_consensus_mode: str = "iupac"
+) -> Dict[str, str]:
+    """
+    Load binding sites from TRANSFAC (.transfac/.tf/.dat/.mtf), FASTA (.fa/.fasta/.fna),
+    CSV (.csv), TSV (.tsv), or plain text (.txt) into a {motif_name: sequence} dictionary.
+    """
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Input file not found: {path}")
+
+    ext = path.suffix.lower()
+    motifs: Dict[str, str] = {}
+
+    if ext in {".transfac", ".tf", ".dat", ".mtf", ".pwm", ".pfm"} or (
+        ext == ".txt" and _is_transfac_content(path)
+    ):
+        motifs = _parse_transfac(path, consensus_mode=transfac_consensus_mode)
+
+    elif ext in {".fa", ".fasta", ".fna"}:
+        name = None
+        seq_parts: List[str] = []
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if name is not None:
+                        _add_unique_motif(motifs, name, "".join(seq_parts))
+                    name = line[1:].split()[0]
+                    seq_parts = []
+                else:
+                    seq_parts.append(line)
+            if name is not None:
+                _add_unique_motif(motifs, name, "".join(seq_parts))
+
+    elif ext in {".csv", ".tsv"}:
+        sep = "\t" if ext == ".tsv" else ","
+        df = pd.read_csv(path, sep=sep)
+        if df.shape[1] < 2:
+            raise ValueError(
+                f"{ext.upper()} file must have at least 2 columns: [motif_name, sequence]."
+            )
+        df = df.dropna(subset=[df.columns[0], df.columns[1]])
+        for _, row in df.iterrows():
+            _add_unique_motif(motifs, str(row.iloc[0]), str(row.iloc[1]))
+
+    elif ext == ".txt":
+        with open(path, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    _add_unique_motif(motifs, parts[0], parts[1])
+                else:
+                    _add_unique_motif(motifs, f"Site_{idx}", parts[0])
+    else:
+        raise ValueError(
+            f"Unsupported file format '{ext}'. "
+            "Use .transfac, .dat, .tf, .fasta, .fa, .csv, .tsv, or .txt."
+        )
+
+    if not motifs:
+        raise ValueError(f"No valid binding sites or matrices found in {path}.")
+
+    return motifs
+
+
+def _normalize_bg(bg_freqs: Optional[Dict[str, float]]) -> Dict[str, float]:
+    if bg_freqs is None:
+        return {"A": 0.25, "C": 0.25, "G": 0.25, "T": 0.25}
+    total = sum(bg_freqs[b] for b in "ACGT")
+    return {b: bg_freqs[b] / total for b in "ACGT"}
+
+
+def _subset_hit_prob(fixed_set: Set[str], rand_size: int, bg: Dict[str, float]) -> float:
+    """Probability a random IUPAC subset of size rand_size overlaps fixed_set."""
+    all_subsets = list(combinations("ACGT", rand_size))
+    weights = [math.prod(bg[b] for b in s) for s in all_subsets]
+    total_w = sum(weights)
+    hit_w = sum(w for s, w in zip(all_subsets, weights) if fixed_set.intersection(s))
+    return hit_w / total_w
+
+
+def build_pair_prob_lookup(
+    bg_freqs: Optional[Dict[str, float]] = None,
+) -> Dict[Tuple[str, str], float]:
+    """Precompute symmetric null match probabilities for all IUPAC character pairs."""
+    bg = _normalize_bg(bg_freqs)
+    is_uniform = all(abs(bg[b] - 0.25) < 1e-12 for b in "ACGT")
+    lookup: Dict[Tuple[str, str], float] = {}
+
+    for c1, s1 in IUPAC_SETS.items():
+        for c2, s2 in IUPAC_SETS.items():
+            a, b = len(s1), len(s2)
+            if is_uniform:
+                p = 1.0 - (math.comb(4 - a, b) / math.comb(4, b))
+            else:
+                p1 = _subset_hit_prob(s1, b, bg)
+                p2 = _subset_hit_prob(s2, a, bg)
+                p = 0.5 * (p1 + p2)
+            lookup[(c1, c2)] = float(min(max(p, 0.0), 1.0))
+
+    return lookup
+
+
+def poisson_binomial_sf(k: int, probs: List[float]) -> float:
+    """Exact survival function P(Sum(Bernoulli(p_i)) >= k) via 1D dynamic programming."""
+    n = len(probs)
+    if k <= 0:
+        return 1.0
+    if k > n or n == 0:
+        return 0.0 if k > n else 1.0
+
+    # Fast path when all positions share the same probability (standard ACGT bases)
+    p0 = probs[0]
+    if all(abs(p - p0) < 1e-12 for p in probs):
+        return float(binom.sf(k - 1, n, p0))
+
+    dp = np.zeros(n + 1, dtype=float)
+    dp[0] = 1.0
+    for pk in probs:
+        if pk >= 1.0:
+            dp[1:] = dp[:-1].copy()
+            dp[0] = 0.0
+        elif pk > 0.0:
+            dp[1:] = dp[1:] * (1.0 - pk) + dp[:-1] * pk
+            dp[0] *= 1.0 - pk
+
+    return float(np.clip(dp[k:].sum(), 0.0, 1.0))
+
+
+def format_alignment(seq1: str, seq2: str, offset: int, orientation: str) -> str:
+    """Create a readable ASCII alignment ('|' exact ACGT, ':' IUPAC overlap, '.' mismatch)."""
+    pad1 = max(0, -offset)
+    pad2 = max(0, offset)
+
+    line1 = " " * pad1 + seq1
+    line2 = " " * pad2 + seq2
+
+    overlap_start = max(pad1, pad2)
+    overlap_end = min(pad1 + len(seq1), pad2 + len(seq2))
+
+    match_chars = []
+    for pos in range(max(len(line1), len(line2))):
+        if overlap_start <= pos < overlap_end:
+            b1 = line1[pos]
+            b2 = line2[pos]
+            s1 = IUPAC_SETS.get(b1, set())
+            s2 = IUPAC_SETS.get(b2, set())
+            if b1 == "N" or b2 == "N" or not s1 or not s2:
+                match_chars.append(".")
+            elif b1 == b2 and len(s1) == 1:
+                match_chars.append("|")
+            elif s1 & s2:
+                match_chars.append(":")
+            else:
+                match_chars.append(".")
+        else:
+            match_chars.append(" ")
+
+    return (
+        f"S1 (FWD) : {line1}\n"
+        f"           {''.join(match_chars)}\n"
+        f"S2 ({orientation}) : {line2}"
+    )
+
+
+def best_overlap_alignment(
+    seq1: str,
+    seq2: str,
+    min_overlap: int = 4,
+    prob_lookup: Optional[Dict[Tuple[str, str], float]] = None,
+) -> Dict:
+    """
+    Align seq1 and seq2 across all forward and reverse-complement offsets
+    with overlap >= min_overlap, returning the best alignment and Šidák-adjusted p-value.
+    """
+    if prob_lookup is None:
+        prob_lookup = build_pair_prob_lookup(None)
+
+    s1 = seq1.strip().upper()
+    s2_fwd = seq2.strip().upper()
+    s2_rev = reverse_complement(s2_fwd)
+
+    if not s1 or not s2_fwd:
+        raise ValueError("Binding site sequences must be non-empty.")
+
+    eff_min_overlap = max(1, min(min_overlap, len(s1), len(s2_fwd)))
+    best = None
+    n_tests = 0
+
+    for orientation, s2 in (("FWD", s2_fwd), ("REV", s2_rev)):
+        for d in range(-(len(s2) - eff_min_overlap), len(s1) - eff_min_overlap + 1):
+            start1 = max(0, d)
+            end1 = min(len(s1), d + len(s2))
+            overlap_len = end1 - start1
+
+            if overlap_len < eff_min_overlap:
+                continue
+
+            start2 = start1 - d
+            sub1 = s1[start1:end1]
+            sub2 = s2[start2 : start2 + overlap_len]
+
+            matches = 0
+            informative_probs: List[float] = []
+
+            for a, b in zip(sub1, sub2):
+                set_a = IUPAC_SETS.get(a)
+                set_b = IUPAC_SETS.get(b)
+                # Skip uninformative 'N' or unknown characters
+                if not set_a or not set_b or a == "N" or b == "N":
+                    continue
+                informative_probs.append(prob_lookup[(a, b)])
+                if set_a & set_b:
+                    matches += 1
+
+            info_len = len(informative_probs)
+            raw_p = poisson_binomial_sf(matches, informative_probs) if info_len > 0 else 1.0
+            n_tests += 1
+
+            if (
+                best is None
+                or raw_p < best["raw_pvalue"]
+                or (
+                    raw_p == best["raw_pvalue"]
+                    and (matches, info_len, overlap_len)
+                    > (best["matches"], best["informative_len"], best["overlap_len"])
+                )
+            ):
+                best = {
+                    "orientation": orientation,
+                    "offset": d,
+                    "overlap_len": overlap_len,
+                    "informative_len": info_len,
+                    "matches": matches,
+                    "identity": (matches / info_len) if info_len > 0 else 0.0,
+                    "raw_pvalue": raw_p,
+                    "s2_oriented": s2,
+                }
+
+    # Šidák correction across all tested offsets & both orientations
+    p_min = min(max(best["raw_pvalue"], 0.0), 1.0)
+    if p_min == 1.0:
+        adj_p = 1.0
+    else:
+        adj_p = float(-np.expm1(n_tests * np.log1p(-p_min)))
+
+    best["adj_pvalue"] = min(max(adj_p, 0.0), 1.0)
+    best["n_tests"] = n_tests
+    best["alignment"] = format_alignment(
+        s1, best["s2_oriented"], best["offset"], best["orientation"]
+    )
+    return best
+
+
+def build_motif_pvalue_matrix(
+    motifs: Dict[str, str],
+    min_overlap: int = 4,
+    bg_freqs: Optional[Dict[str, float]] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Compute a symmetric motif-by-motif matrix of adjusted p-values
+    and a detailed summary table of all unique pairs.
+    """
+    names = list(motifs.keys())
+    n = len(names)
+    prob_lookup = build_pair_prob_lookup(bg_freqs)
+
+    pval_matrix = np.ones((n, n), dtype=float)
+    pair_records: List[Dict] = []
+
+    for i in range(n):
+        for j in range(i, n):
+            res = best_overlap_alignment(
+                motifs[names[i]],
+                motifs[names[j]],
+                min_overlap=min_overlap,
+                prob_lookup=prob_lookup,
+            )
+            pval_matrix[i, j] = res["adj_pvalue"]
+            pval_matrix[j, i] = res["adj_pvalue"]
+
+            if i < j:
+                pair_records.append(
+                    {
+                        "motif_1": names[i],
+                        "motif_2": names[j],
+                        "seq_1": motifs[names[i]],
+                        "seq_2": motifs[names[j]],
+                        "orientation": res["orientation"],
+                        "offset": res["offset"],
+                        "matches": res["matches"],
+                        "informative_len": res["informative_len"],
+                        "overlap_len": res["overlap_len"],
+                        "identity": round(res["identity"], 3),
+                        "raw_pvalue": res["raw_pvalue"],
+                        "adj_pvalue": res["adj_pvalue"],
+                        "alignment": res["alignment"],
+                    }
+                )
+
+    matrix_df = pd.DataFrame(pval_matrix, index=names, columns=names)
+    pairs_df = (
+        pd.DataFrame(pair_records).sort_values("adj_pvalue").reset_index(drop=True)
+    )
+    return matrix_df, pairs_df
+
+
+def main() -> None:
+    out_dir = Path(OUTPUT_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load binding site sequences / TRANSFAC motifs
+    binding_sites = load_binding_sites(
+        INPUT_FILE, transfac_consensus_mode=TRANSFAC_CONSENSUS_MODE
+    )
+    print(f"Loaded {len(binding_sites)} motifs/sites from: {INPUT_FILE}")
+
+    # 2. Align all pairs (FWD and REV) & calculate p-values
+    pvalue_matrix, pairwise_summary = build_motif_pvalue_matrix(
+        binding_sites,
+        min_overlap=MIN_OVERLAP,
+        bg_freqs=BG_FREQS,
+    )
+
+    # 3. Save outputs to CSV
+    matrix_out = out_dir / "motif_pvalue_matrix.csv"
+    summary_out = out_dir / "pairwise_alignments_summary.csv"
+    pvalue_matrix.to_csv(matrix_out)
+    pairwise_summary.to_csv(summary_out, index=False)
+
+    print(f"\nSaved p-value matrix to:      {matrix_out}")
+    print(f"Saved alignment summary to:   {summary_out}")
+
+    # 4. Print a quick preview to the terminal
+    pd.set_option("display.max_columns", None)
+    pd.set_option("display.width", 140)
+
+    print("\n=== Top 5 Shared Binding Site Pairs (Lowest Adjusted P-Value) ===")
+    for _, row in pairwise_summary.head(5).iterrows():
+        print(
+            f"\n{row['motif_1']} vs {row['motif_2']} | "
+            f"Orientation: {row['orientation']} | "
+            f"Matches: {row['matches']}/{row['informative_len']} "
+            f"(overlap {row['overlap_len']}, {row['identity']:.1%}) | "
+            f"Adj p-value: {row['adj_pvalue']:.3e}"
+        )
+        print(row["alignment"])
+
+
+if __name__ == "__main__":
+    main()
