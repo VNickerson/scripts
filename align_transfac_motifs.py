@@ -3,26 +3,26 @@ r"""
 SCRIPT NAME: align_transfac_motifs.py
 
 WHAT THIS SCRIPT DOES:
-    1. Reads a merged TRANSFAC file containing multiple transcription factor
-       binding site (TFBS) motifs and retains all original motif metadata and
-       matrix information from the input file.
+    1. Reads a merged TRANSFAC file containing transcription factor binding
+       site (TFBS) motifs and keeps ALL motifs and ALL original metadata and
+       matrix information from the input file (no motif filtering).
     2. Computes both Forward (FWD) and Reverse-Complement (REV) Position
        Probability Matrices (PPMs) and IUPAC consensus sequences for each motif.
-    3. Performs an ungapped sliding-window alignment of every motif (both FWD
-       and REV orientations) against all other motifs in the file, scoring
+    3. Performs an ungapped sliding-window alignment of EVERY motif (both FWD
+       and REV orientations) against ALL other motifs in the file, scoring
        alignments by column-wise Pearson Correlation Coefficient (PCC).
     4. Builds an empirical column-pair null distribution from the dataset and
        uses 1D Dynamic Programming (convolution) to calculate a p-value for
-       each alignment (along with offset-adjusted p-values and BH FDR q-values).
-    5. Generates easy-to-read output files that display visual sequence
-       alignments (with match bars), retain all input file information, note
-       this script as the generator, and include the generation date and time
-       at the end of every file name.
-    6. Creates an Excel (.xlsx) companion file for EVERY generated output file:
-         - <prefix>_alignments_summary_<TIMESTAMP>.tsv    & .xlsx
-         - <prefix>_alignments_visual_<TIMESTAMP>.txt     & .xlsx
-         - <prefix>_input_motifs_retained_<TIMESTAMP>.txt & .xlsx
-         - <prefix>_summary_report_<TIMESTAMP>.txt        & .xlsx
+       every alignment (along with offset-adjusted p-values and BH FDR q-values).
+    5. Keeps 100% of all motifs, all alignments, and all scores—making NO
+       filtering or retention decisions—and outputs easy-to-read files showing
+       visual sequence alignments, generating script info, and date/time stamps.
+    6. Creates an Excel (.xlsx) companion file for EVERY generated output file
+       (automatically splitting across numbered Excel tabs if >1,000,000 rows):
+         - <prefix>_alignments_summary_<TIMESTAMP>.tsv  & .xlsx
+         - <prefix>_alignments_visual_<TIMESTAMP>.txt   & .xlsx
+         - <prefix>_input_motifs_all_<TIMESTAMP>.txt    & .xlsx
+         - <prefix>_summary_report_<TIMESTAMP>.txt      & .xlsx
 
 USER INPUTS REQUIRED (TYPES & EXAMPLES):
     You can provide these inputs in THREE ways (in order of priority):
@@ -34,81 +34,37 @@ USER INPUTS REQUIRED (TYPES & EXAMPLES):
 
     1. Input Merged TRANSFAC File Pathway (Type: String - File Path)
        - Flag: -i / --input  (or DIRECT_INPUT_FILE in script)
-       - Description: Path to the merged TRANSFAC file containing the motifs.
        - Examples:
-           * MobaXterm / Linux / HPC : /home/username/data/merged_transfac_2026-12-15.transfac
-           * Relative path           : ./merged_output/merged_transfac.transfac
-           * Windows                 : C:\Users\username\Documents\merged_transfac.transfac
+           * Linux / HPC : /user/bdn2/Vertebrate_output_1215/merged.transfac
+           * Windows     : C:\Users\username\Documents\merged.transfac
 
     2. Output Directory Pathway (Type: String - Folder Path)
        - Flag: -o / --output  (or DIRECT_OUTPUT_DIR in script)
-       - Description: Path to the folder where all generated alignment,
-         retained-input, summary report, and Excel (.xlsx) files will be saved.
-         (Created automatically if it does not already exist.)
        - Examples:
-           * MobaXterm / Linux / HPC : /home/username/results/motif_alignments
-           * Relative path           : ./alignment_results
-           * Windows                 : C:\Users\username\Documents\alignment_results
+           * Linux / HPC : /user/bdn2/Vertebrate_output_1215
+           * Windows     : C:\Users\username\Documents\alignment_results
 
     3. Minimum Motif Overlap Length (Type: Integer - Optional, Default: 4)
        - Flag: -m / --min-overlap  (or DIRECT_MIN_OVERLAP in script)
-       - Description: Minimum number of overlapping base positions required
-         for a sliding-window alignment between two motifs.
-       - Examples:
-           * Default                 : 4
-           * Stricter overlap        : 6
 
-    4. Maximum P-Value Cutoff (Type: Float - Optional, Default: 1.0)
-       - Flag: -p / --pval-cutoff  (or DIRECT_PVAL_CUTOFF in script)
-       - Description: Only write alignments with P_Value <= cutoff to the
-         output files. Use 1.0 to keep all alignments, or 0.05 for significant
-         alignments only (recommended for very large motif files).
-       - Examples:
-           * Keep all alignments     : 1.0
-           * Significant only        : 0.05
-
-    5. Output Filename Prefix (Type: String - Optional, Default: transfac)
+    4. Output Filename Prefix (Type: String - Optional, Default: transfac)
        - Flag: --prefix  (or DIRECT_PREFIX in script)
-       - Description: Starting label for generated filenames before the type
-         and date/time stamp are appended.
-       - Examples:
-           * Default                 : transfac
-             -> Output example       : transfac_alignments_summary_2026-12-15_12-15-00.xlsx
-           * Custom                  : human_tfbs
-             -> Output example       : human_tfbs_alignments_summary_2026-12-15_12-15-00.xlsx
 
 DEPENDENCIES:
-    - Python 3.8+
+    - Python 3.10+
     - openpyxl (for generating .xlsx Excel files): pip install openpyxl
 ================================================================================
 """
-
-# ==============================================================================
-# DIRECT USER INPUTS (Use this section if command-line arguments aren't possible)
-# Fill in your paths/settings below. Leave DIRECT_INPUT_FILE and DIRECT_OUTPUT_DIR
-# as "" to use command-line arguments or interactive terminal prompts instead.
-# ==============================================================================
-DIRECT_INPUT_FILE = "/user/bdn2/Vertebrate_output_1215/vertebrate_transfac_merged_2026-12-15_11-41-28.transfac"       # Example: r"/home/username/data/merged_transfac.transfac"
-DIRECT_OUTPUT_DIR = "/user/bdn2/Vertebrate_output_1215"       # Example: r"/home/username/results/motif_alignments"
-DIRECT_MIN_OVERLAP = 4       # Integer (Default: 4)
-DIRECT_PVAL_CUTOFF = 1.0     # Float   (Default: 1.0 = keep all alignments)
-DIRECT_PREFIX = "transfac"   # String  (Default: "transfac")
-# ==============================================================================
-
-#from __future__ import annotations
 
 import argparse
 import math
 import random
 import sys
+from array import array
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-import pandas as pd
-from openpyxl.formatting.rule import ColorScaleRule
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 
 try:
     import openpyxl
@@ -119,10 +75,23 @@ try:
 except ImportError:
     OPENPYXL_AVAILABLE = False
 
-# Constants for PCC discretization in DP p-value calculation
+
+# ==============================================================================
+# DIRECT USER INPUTS (Use this section if command-line arguments aren't possible)
+# Fill in your paths/settings below. Leave DIRECT_INPUT_FILE and DIRECT_OUTPUT_DIR
+# as "" to use command-line arguments or interactive terminal prompts instead.
+# ==============================================================================
+DIRECT_INPUT_FILE = "/user/bdn2/Vertebrate_output_1215/vertebrate_transfac_merged_2026-12-15_11-41-28.transfac"
+DIRECT_OUTPUT_DIR = "/user/bdn2/Vertebrate_output_1215"
+DIRECT_MIN_OVERLAP = 4       # Integer (Default: 4)
+DIRECT_PREFIX = "transfac"   # String  (Default: "transfac")
+# ==============================================================================
+
+
 PCC_SCALE = 100
-PCC_OFFSET = 100  # Maps PCC in [-1.0, +1.0] to integer bin [0, 200]
+PCC_OFFSET = 100
 NUM_BINS = 2 * PCC_OFFSET + 1
+EXCEL_ROWS_PER_SHEET = 1_000_000  # Safely under Excel's 1,048,576-row limit per tab
 
 IUPAC_MAP = {
     frozenset(["A"]): "A",
@@ -143,7 +112,7 @@ IUPAC_MAP = {
 }
 
 
-@dataclass
+@dataclass(slots=True)
 class Motif:
     index: int
     display_id: str
@@ -164,12 +133,12 @@ class Motif:
         return len(self.ppm_fwd)
 
 
-@dataclass
+@dataclass(slots=True)
 class AlignmentResult:
     query: Motif
     target: Motif
-    query_orientation: str  # "FWD" or "REV"
-    target_orientation: str  # "FWD"
+    query_orientation: str
+    target_orientation: str
     best_offset: int
     overlap_len: int
     mean_pcc: float
@@ -177,20 +146,13 @@ class AlignmentResult:
     p_value: float
     offset_adj_p_value: float
     fdr_q_value: float
-    exact_matches: int
-    query_aligned_str: str
-    match_bar: str
-    target_aligned_str: str
-    visual_block: str
 
 
 def clean_path(raw_input: str) -> Path:
-    """Strip quotes/whitespace and expand ~ to the user's home directory."""
     return Path(raw_input.strip().strip('"').strip("'")).expanduser()
 
 
 def row_to_iupac(probs: tuple[float, float, float, float]) -> str:
-    """Convert a 4-base probability tuple (A, C, G, T) into an IUPAC character."""
     bases = ["A", "C", "G", "T"]
     ranked = sorted(zip(bases, probs), key=lambda x: x[1], reverse=True)
     top_base, top_val = ranked[0]
@@ -211,7 +173,6 @@ def row_to_iupac(probs: tuple[float, float, float, float]) -> str:
 def normalize_row_for_pcc(
     probs: tuple[float, float, float, float]
 ) -> tuple[float, float, float, float]:
-    """Center a probability vector at 0.25 and scale to unit length for fast PCC dot products."""
     centered = [p - 0.25 for p in probs]
     norm = math.sqrt(sum(c * c for c in centered))
     if norm < 1e-12:
@@ -227,15 +188,27 @@ def normalize_row_for_pcc(
 def reverse_complement_ppm(
     ppm: list[tuple[float, float, float, float]]
 ) -> list[tuple[float, float, float, float]]:
-    """Reverse positions and swap A<->T and C<->G."""
-    # Input order: (A, C, G, T) -> Complement order: (T, G, C, A)
     return [(row[3], row[2], row[1], row[0]) for row in reversed(ppm)]
+
+
+def _is_matrix_row(parts: list[str]) -> bool:
+    if len(parts) < 5:
+        return False
+    row_num = parts[0].rstrip(":.")
+    if not row_num.isdigit():
+        return False
+    try:
+        for val in parts[1:5]:
+            float(val)
+        return True
+    except ValueError:
+        return False
 
 
 def parse_transfac_file(input_path: Path) -> tuple[list[str], list[Motif]]:
     """
-    Parse a merged TRANSFAC file while preserving all original file-level header
-    lines and each motif's full raw block.
+    Parse ALL motifs from a merged TRANSFAC file while preserving all original
+    file-level header lines and every motif's full raw block.
     """
     with open(input_path, "r", encoding="utf-8", errors="replace") as f:
         raw_lines = f.read().splitlines()
@@ -244,12 +217,14 @@ def parse_transfac_file(input_path: Path) -> tuple[list[str], list[Motif]]:
     blocks: list[list[str]] = []
     current_block: list[str] = []
     seen_first_motif_tag = False
+    saw_matrix_in_current = False
 
     motif_start_tags = {"AC", "ID", "NA", "DE", "P0", "PO"}
 
     for line in raw_lines:
         stripped = line.strip()
-        first_token = stripped.split()[0].upper() if stripped else ""
+        parts = stripped.split()
+        first_token = parts[0].upper() if parts else ""
 
         if not seen_first_motif_tag and first_token not in motif_start_tags:
             if stripped.startswith("#") or stripped.startswith("//") or not stripped:
@@ -259,11 +234,22 @@ def parse_transfac_file(input_path: Path) -> tuple[list[str], list[Motif]]:
         if first_token in motif_start_tags:
             seen_first_motif_tag = True
 
+        # Safeguard: if a new AC/ID appears after matrix rows even without '//', split block
+        if saw_matrix_in_current and first_token in {"AC", "ID"} and current_block:
+            if any(x.strip() and x.strip() != "//" for x in current_block):
+                blocks.append(current_block)
+            current_block = []
+            saw_matrix_in_current = False
+
+        if first_token in {"P0", "PO"} or _is_matrix_row(parts):
+            saw_matrix_in_current = True
+
         current_block.append(line)
         if stripped == "//":
             if any(x.strip() and x.strip() != "//" for x in current_block):
                 blocks.append(current_block)
             current_block = []
+            saw_matrix_in_current = False
 
     if any(x.strip() and x.strip() != "//" for x in current_block):
         blocks.append(current_block)
@@ -271,7 +257,7 @@ def parse_transfac_file(input_path: Path) -> tuple[list[str], list[Motif]]:
     motifs: list[Motif] = []
     used_display_ids: dict[str, int] = {}
 
-    for block in blocks:
+    for block_idx, block in enumerate(blocks, start=1):
         accession = "N/A"
         motif_id = "N/A"
         name_parts: list[str] = []
@@ -292,24 +278,22 @@ def parse_transfac_file(input_path: Path) -> tuple[list[str], list[Motif]]:
                 in_matrix = True
                 continue
 
-            if in_matrix:
-                if tag.isdigit() and len(parts) >= 5:
-                    try:
-                        vals = [float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])]
-                        row_sum = sum(vals)
-                        if row_sum > 0:
-                            probs = (
-                                vals[0] / row_sum,
-                                vals[1] / row_sum,
-                                vals[2] / row_sum,
-                                vals[3] / row_sum,
-                            )
-                        else:
-                            probs = (0.25, 0.25, 0.25, 0.25)
-                        ppm_fwd.append(probs)
-                        continue
-                    except ValueError:
-                        in_matrix = False
+            if in_matrix or _is_matrix_row(parts):
+                if _is_matrix_row(parts):
+                    in_matrix = True
+                    vals = [float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])]
+                    row_sum = sum(vals)
+                    if row_sum > 0:
+                        probs = (
+                            vals[0] / row_sum,
+                            vals[1] / row_sum,
+                            vals[2] / row_sum,
+                            vals[3] / row_sum,
+                        )
+                    else:
+                        probs = (0.25, 0.25, 0.25, 0.25)
+                    ppm_fwd.append(probs)
+                    continue
                 else:
                     in_matrix = False
 
@@ -327,6 +311,10 @@ def parse_transfac_file(input_path: Path) -> tuple[list[str], list[Motif]]:
                 meta_items.append(f"{tag}={rest}")
 
         if not ppm_fwd:
+            print(
+                f"[WARNING] Block #{block_idx} (AC={accession}, ID={motif_id}) "
+                f"contained no numeric matrix rows and could not be aligned."
+            )
             continue
 
         idx = len(motifs) + 1
@@ -370,7 +358,6 @@ def parse_transfac_file(input_path: Path) -> tuple[list[str], list[Motif]]:
 
 
 def dot_pcc(u: tuple[float, float, float, float], v: tuple[float, float, float, float]) -> float:
-    """Fast Pearson Correlation Coefficient between two pre-normalized 4-element vectors."""
     r = u[0] * v[0] + u[1] * v[1] + u[2] * v[2] + u[3] * v[3]
     if r > 1.0:
         return 1.0
@@ -380,14 +367,8 @@ def dot_pcc(u: tuple[float, float, float, float], v: tuple[float, float, float, 
 
 
 def build_dp_survival_tables(motifs: list[Motif], max_overlap: int) -> dict[int, list[float]]:
-    """
-    Build an empirical single-column PCC null distribution from all motif columns
-    and convolve it via 1D Dynamic Programming to compute P(Sum_PCC >= score) for
-    every possible overlap width w = 1 .. max_overlap.
-    """
     all_cols = [col for m in motifs for col in m.norm_fwd]
 
-    # Add synthetic random probability columns if the dataset is tiny
     if len(all_cols) < 30:
         rng_aug = random.Random(42)
         for _ in range(50):
@@ -450,10 +431,6 @@ def build_visual_strings(
     t_norm: list[tuple[float, float, float, float]],
     offset: int,
 ) -> tuple[str, str, str, str, int]:
-    """
-    Create aligned monospace strings for visual validation.
-    offset = target index aligned with query index 0.
-    """
     q_pad = max(0, offset)
     t_pad = max(0, -offset)
     total_width = max(q_pad + len(q_cons), t_pad + len(t_cons))
@@ -492,13 +469,28 @@ def build_visual_strings(
     return q_line, m_line, t_line, block, exact_matches
 
 
+def get_alignment_visuals(res: AlignmentResult) -> tuple[str, str, str, str, int]:
+    """Compute visual strings on-the-fly during file writing to keep RAM low."""
+    q_norm = res.query.norm_fwd if res.query_orientation == "FWD" else res.query.norm_rev
+    q_cons = res.query.consensus_fwd if res.query_orientation == "FWD" else res.query.consensus_rev
+    return build_visual_strings(
+        q_cons, res.target.consensus_fwd, q_norm, res.target.norm_fwd, res.best_offset
+    )
+
+
 def align_all_motifs(
     motifs: list[Motif],
     min_overlap: int,
     survival_tables: dict[int, list[float]],
-) -> list[AlignmentResult]:
-    """Align every motif (both FWD and REV) against all other motifs."""
+) -> tuple[list[AlignmentResult], int, int]:
+    """
+    Align EVERY motif (both FWD and REV) against ALL other motifs.
+    No alignments or motifs are filtered out or dropped.
+    Returns: (all_results_sorted, sig_p05_count, sig_fdr05_count)
+    """
+    all_pvals = array("d")
     results: list[AlignmentResult] = []
+    sig_p05_count = 0
 
     for i, query in enumerate(motifs):
         for j, target in enumerate(motifs):
@@ -507,17 +499,15 @@ def align_all_motifs(
 
             eff_min_ov = min(min_overlap, query.length, target.length)
             t_norm = target.norm_fwd
-            t_cons = target.consensus_fwd
 
             for q_orient in ("FWD", "REV"):
                 q_norm = query.norm_fwd if q_orient == "FWD" else query.norm_rev
-                q_cons = query.consensus_fwd if q_orient == "FWD" else query.consensus_rev
 
                 min_offset = -(query.length - eff_min_ov)
                 max_offset = target.length - eff_min_ov
                 num_offsets = max_offset - min_offset + 1
 
-                best_tuple = None  # (p_val, -total_score, offset, overlap, total_score)
+                best_tuple = None
 
                 for offset in range(min_offset, max_offset + 1):
                     q_start = max(0, -offset)
@@ -544,16 +534,15 @@ def align_all_motifs(
                     continue
 
                 p_val, _, best_offset, overlap, total_score = best_tuple
+                all_pvals.append(p_val)
+                if p_val <= 0.05:
+                    sig_p05_count += 1
+
                 mean_pcc = total_score / overlap
-                # Offset-adjusted p-value: 1 - (1 - p)^num_offsets (stable for tiny p)
                 if p_val < 1e-7:
                     adj_p = min(1.0, p_val * num_offsets)
                 else:
                     adj_p = min(1.0, 1.0 - (1.0 - p_val) ** num_offsets)
-
-                q_line, m_line, t_line, v_block, exact_matches = build_visual_strings(
-                    q_cons, t_cons, q_norm, t_norm, best_offset
-                )
 
                 results.append(
                     AlignmentResult(
@@ -567,29 +556,27 @@ def align_all_motifs(
                         total_score=total_score,
                         p_value=p_val,
                         offset_adj_p_value=adj_p,
-                        fdr_q_value=1.0,  # Populated next via BH
-                        exact_matches=exact_matches,
-                        query_aligned_str=q_line,
-                        match_bar=m_line,
-                        target_aligned_str=t_line,
-                        visual_block=v_block,
+                        fdr_q_value=1.0,
                     )
                 )
 
-    # Sort by significance (lowest p-value first, highest score tiebreaker)
     results.sort(key=lambda r: (r.p_value, -r.total_score))
 
-    # Benjamini-Hochberg FDR q-value across all tested alignments
-    n_total = len(results)
+    n_total = len(all_pvals)
+    sig_fdr05_count = 0
     if n_total > 0:
         prev_q = 1.0
         for rank in range(n_total, 0, -1):
             res = results[rank - 1]
             bh = min(1.0, res.p_value * n_total / rank)
-            prev_q = min(prev_q, bh)
+            if bh < prev_q:
+                prev_q = bh
+            if prev_q <= 0.05:
+                sig_fdr05_count += 1
             res.fdr_q_value = prev_q
+    del all_pvals
 
-    return results
+    return results, sig_p05_count, sig_fdr05_count
 
 
 def build_run_metadata_rows(
@@ -598,24 +585,20 @@ def build_run_metadata_rows(
     output_dir: Path,
     timestamp_pretty: str,
     motif_count: int,
-    total_tested: int,
-    filtered_count: int,
+    total_alignments: int,
     min_overlap: int,
-    pval_cutoff: float,
     file_header_lines: list[str],
 ) -> list[tuple[str, str]]:
-    """Return structured metadata rows retained across all output files."""
     header_note = " | ".join(line.strip() for line in file_header_lines if line.strip())
     return [
         ("Generated By Script", script_name),
         ("Generated Date & Time", timestamp_pretty),
         ("Input Merged TRANSFAC File", str(input_path)),
         ("Output Directory", str(output_dir)),
-        ("Total Motifs Parsed", str(motif_count)),
-        ("Total Alignments Calculated", str(total_tested)),
-        ("Alignments Passing Cutoff", str(filtered_count)),
+        ("Total Motifs Parsed & Aligned", str(motif_count)),
+        ("Total Alignments Generated", str(total_alignments)),
+        ("Filtering Applied", "None (All motifs and all alignments kept)"),
         ("Minimum Overlap (bp)", str(min_overlap)),
-        ("P-Value Cutoff", str(pval_cutoff)),
         ("Scoring & P-Value Method", "Column-wise Pearson Correlation + 1D DP Empirical Null"),
         ("Input File Header Comments", header_note if header_note else "None"),
     ]
@@ -625,34 +608,32 @@ def add_excel_metadata_and_motifs_sheets(
     wb: "openpyxl.Workbook",
     metadata_rows: list[tuple[str, str]],
     motifs: list[Motif],
+    write_only: bool = False,
 ) -> None:
-    """Add Run_Metadata and Input_Motifs_Retained sheets so every Excel file retains full input info."""
     header_fill = PatternFill("solid", fgColor="1F4E78")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     body_font = Font(name="Calibri", size=10)
     mono_font = Font(name="Courier New", size=9)
 
-    # Sheet: Run_Metadata
     ws_meta = wb.create_sheet("Run_Metadata")
-    ws_meta.append(["Parameter / Field", "Value"])
-    for cell in ws_meta[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="left", vertical="center")
-
-    for k, v in metadata_rows:
-        ws_meta.append([k, v[:32700]])
-    for row in ws_meta.iter_rows(min_row=2):
-        for cell in row:
-            cell.font = body_font
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-
     ws_meta.column_dimensions["A"].width = 32
     ws_meta.column_dimensions["B"].width = 95
     ws_meta.freeze_panes = "A2"
+    ws_meta.append(["Parameter / Field", "Value"])
+    for k, v in metadata_rows:
+        ws_meta.append([k, v[:32700]])
 
-    # Sheet: Input_Motifs_Retained
-    ws_mot = wb.create_sheet("Input_Motifs_Retained")
+    if not write_only:
+        for cell in ws_meta[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+        for row in ws_meta.iter_rows(min_row=2):
+            for cell in row:
+                cell.font = body_font
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+
+    ws_mot = wb.create_sheet("All_Input_Motifs")
     mot_headers = [
         "Motif_Index",
         "Display_ID",
@@ -665,12 +646,13 @@ def add_excel_metadata_and_motifs_sheets(
         "Metadata_Summary",
         "Full_Original_TRANSFAC_Block",
     ]
-    ws_mot.append(mot_headers)
-    for cell in ws_mot[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    widths = [12, 20, 16, 18, 30, 11, 20, 20, 40, 55]
+    for col_idx, w in enumerate(widths, start=1):
+        ws_mot.column_dimensions[get_column_letter(col_idx)].width = w
+    ws_mot.freeze_panes = "A2"
+    ws_mot.auto_filter.ref = f"A1:{get_column_letter(len(mot_headers))}{max(1, len(motifs) + 1)}"
 
+    ws_mot.append(mot_headers)
     for m in motifs:
         ws_mot.append(
             [
@@ -687,16 +669,15 @@ def add_excel_metadata_and_motifs_sheets(
             ]
         )
 
-    for row in ws_mot.iter_rows(min_row=2):
-        for idx, cell in enumerate(row):
-            cell.font = mono_font if idx in (6, 7, 9) else body_font
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-
-    widths = [12, 20, 16, 18, 30, 11, 20, 20, 40, 55]
-    for col_idx, w in enumerate(widths, start=1):
-        ws_mot.column_dimensions[get_column_letter(col_idx)].width = w
-    ws_mot.freeze_panes = "A2"
-    ws_mot.auto_filter.ref = f"A1:{get_column_letter(len(mot_headers))}{max(1, len(motifs) + 1)}"
+    if not write_only:
+        for cell in ws_mot[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for row in ws_mot.iter_rows(min_row=2):
+            for idx, cell in enumerate(row):
+                cell.font = mono_font if idx in (6, 7, 9) else body_font
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
 
 
 def write_summary_files(
@@ -707,7 +688,6 @@ def write_summary_files(
     motifs: list[Motif],
     alignments: list[AlignmentResult],
 ) -> list[Path]:
-    """Write motif_alignments_summary_<timestamp>.tsv and .xlsx."""
     created: list[Path] = []
     tsv_path = out_dir / f"{prefix}_alignments_summary_{timestamp}.tsv"
     xlsx_path = out_dir / f"{prefix}_alignments_summary_{timestamp}.xlsx"
@@ -747,6 +727,7 @@ def write_summary_files(
         f.write("\t".join(headers) + "\n")
 
         for rank, res in enumerate(alignments, start=1):
+            q_line, m_line, t_line, _, exact_matches = get_alignment_visuals(res)
             row = [
                 str(rank),
                 res.query.display_id,
@@ -766,10 +747,10 @@ def write_summary_files(
                 f"{res.p_value:.3e}",
                 f"{res.offset_adj_p_value:.3e}",
                 f"{res.fdr_q_value:.3e}",
-                str(res.exact_matches),
-                res.query_aligned_str,
-                res.match_bar,
-                res.target_aligned_str,
+                str(exact_matches),
+                q_line,
+                m_line,
+                t_line,
                 res.query.metadata_summary,
                 res.target.metadata_summary,
             ]
@@ -777,80 +758,137 @@ def write_summary_files(
     created.append(tsv_path)
 
     if OPENPYXL_AVAILABLE:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Alignments_Summary"
-
-        header_fill = PatternFill("solid", fgColor="1F4E78")
-        header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-        body_font = Font(name="Calibri", size=10)
-        mono_font = Font(name="Courier New", size=10)
-        sig_fill = PatternFill("solid", fgColor="E2EFDA")
-        alt_fill = PatternFill("solid", fgColor="F7F9FC")
-
-        ws.append(headers)
-        for cell in ws[1]:
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-
-        # Prevent Excel formula injection if alignment string starts with '='
-        for rank, res in enumerate(alignments, start=1):
-            row_vals = [
-                rank,
-                res.query.display_id,
-                res.query.accession,
-                res.query.name_desc,
-                res.query.length,
-                res.query_orientation,
-                res.target.display_id,
-                res.target.accession,
-                res.target.name_desc,
-                res.target.length,
-                res.target_orientation,
-                res.best_offset,
-                res.overlap_len,
-                round(res.mean_pcc, 4),
-                round(res.total_score, 4),
-                res.p_value,
-                res.offset_adj_p_value,
-                res.fdr_q_value,
-                res.exact_matches,
-                res.query_aligned_str,
-                res.match_bar,
-                res.target_aligned_str,
-                res.query.metadata_summary[:32700],
-                res.target.metadata_summary[:32700],
-            ]
-            ws.append(row_vals)
-
-        max_styled_rows = min(len(alignments) + 1, 50001)
-        for r_idx in range(2, max_styled_rows + 1):
-            p_cell = ws.cell(row=r_idx, column=16)
-            is_sig = isinstance(p_cell.value, (int, float)) and p_cell.value <= 0.05
-            row_fill = sig_fill if is_sig else (alt_fill if r_idx % 2 == 0 else None)
-
-            for c_idx in range(1, len(headers) + 1):
-                cell = ws.cell(row=r_idx, column=c_idx)
-                cell.font = mono_font if c_idx in (20, 21, 22) else body_font
-                if row_fill is not None:
-                    cell.fill = row_fill
-                if c_idx in (14, 15):
-                    cell.number_format = "0.0000"
-                elif c_idx in (16, 17, 18):
-                    cell.number_format = "0.00E+00"
-
         col_widths = [
             8, 18, 14, 24, 10, 12, 18, 14, 24, 10, 12,
             11, 11, 11, 12, 13, 15, 13, 12, 24, 24, 24, 34, 34,
         ]
-        for idx, w in enumerate(col_widths, start=1):
-            ws.column_dimensions[get_column_letter(idx)].width = w
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(alignments) + 1)}"
+        use_streaming = len(alignments) > 10_000
+        num_chunks = max(1, math.ceil(len(alignments) / EXCEL_ROWS_PER_SHEET))
 
-        add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs)
-        wb.save(xlsx_path)
+        if use_streaming:
+            wb = openpyxl.Workbook(write_only=True)
+            for chunk_idx in range(num_chunks):
+                start = chunk_idx * EXCEL_ROWS_PER_SHEET
+                end = min(len(alignments), start + EXCEL_ROWS_PER_SHEET)
+                sheet_name = (
+                    "Alignments_Summary"
+                    if num_chunks == 1
+                    else f"Alignments_Summary_{chunk_idx + 1}"
+                )
+                ws = wb.create_sheet(sheet_name)
+                for idx, w in enumerate(col_widths, start=1):
+                    ws.column_dimensions[get_column_letter(idx)].width = w
+                ws.freeze_panes = "A2"
+                ws.auto_filter.ref = (
+                    f"A1:{get_column_letter(len(headers))}{max(1, (end - start) + 1)}"
+                )
+                ws.append(headers)
+                for rank_offset, res in enumerate(alignments[start:end], start=start + 1):
+                    q_line, m_line, t_line, _, exact_matches = get_alignment_visuals(res)
+                    ws.append(
+                        [
+                            rank_offset,
+                            res.query.display_id,
+                            res.query.accession,
+                            res.query.name_desc,
+                            res.query.length,
+                            res.query_orientation,
+                            res.target.display_id,
+                            res.target.accession,
+                            res.target.name_desc,
+                            res.target.length,
+                            res.target_orientation,
+                            res.best_offset,
+                            res.overlap_len,
+                            round(res.mean_pcc, 4),
+                            round(res.total_score, 4),
+                            res.p_value,
+                            res.offset_adj_p_value,
+                            res.fdr_q_value,
+                            exact_matches,
+                            q_line,
+                            m_line,
+                            t_line,
+                            res.query.metadata_summary[:32700],
+                            res.target.metadata_summary[:32700],
+                        ]
+                    )
+            add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs, write_only=True)
+            wb.save(xlsx_path)
+        else:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Alignments_Summary"
+
+            header_fill = PatternFill("solid", fgColor="1F4E78")
+            header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+            body_font = Font(name="Calibri", size=10)
+            mono_font = Font(name="Courier New", size=10)
+            sig_fill = PatternFill("solid", fgColor="E2EFDA")
+            alt_fill = PatternFill("solid", fgColor="F7F9FC")
+
+            ws.append(headers)
+            for cell in ws[1]:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+            for rank, res in enumerate(alignments, start=1):
+                q_line, m_line, t_line, _, exact_matches = get_alignment_visuals(res)
+                ws.append(
+                    [
+                        rank,
+                        res.query.display_id,
+                        res.query.accession,
+                        res.query.name_desc,
+                        res.query.length,
+                        res.query_orientation,
+                        res.target.display_id,
+                        res.target.accession,
+                        res.target.name_desc,
+                        res.target.length,
+                        res.target_orientation,
+                        res.best_offset,
+                        res.overlap_len,
+                        round(res.mean_pcc, 4),
+                        round(res.total_score, 4),
+                        res.p_value,
+                        res.offset_adj_p_value,
+                        res.fdr_q_value,
+                        exact_matches,
+                        q_line,
+                        m_line,
+                        t_line,
+                        res.query.metadata_summary[:32700],
+                        res.target.metadata_summary[:32700],
+                    ]
+                )
+
+            for r_idx in range(2, len(alignments) + 2):
+                p_cell = ws.cell(row=r_idx, column=16)
+                is_sig = isinstance(p_cell.value, (int, float)) and p_cell.value <= 0.05
+                row_fill = sig_fill if is_sig else (alt_fill if r_idx % 2 == 0 else None)
+
+                for c_idx in range(1, len(headers) + 1):
+                    cell = ws.cell(row=r_idx, column=c_idx)
+                    cell.font = mono_font if c_idx in (20, 21, 22) else body_font
+                    if row_fill is not None:
+                        cell.fill = row_fill
+                    if c_idx in (14, 15):
+                        cell.number_format = "0.0000"
+                    elif c_idx in (16, 17, 18):
+                        cell.number_format = "0.00E+00"
+
+            for idx, w in enumerate(col_widths, start=1):
+                ws.column_dimensions[get_column_letter(idx)].width = w
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = (
+                f"A1:{get_column_letter(len(headers))}{max(1, len(alignments) + 1)}"
+            )
+
+            add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs, write_only=False)
+            wb.save(xlsx_path)
+
         created.append(xlsx_path)
 
     return created
@@ -864,7 +902,6 @@ def write_visual_files(
     motifs: list[Motif],
     alignments: list[AlignmentResult],
 ) -> list[Path]:
-    """Write motif_alignments_visual_<timestamp>.txt and .xlsx for easy visual validation."""
     created: list[Path] = []
     txt_path = out_dir / f"{prefix}_alignments_visual_{timestamp}.txt"
     xlsx_path = out_dir / f"{prefix}_alignments_visual_{timestamp}.xlsx"
@@ -880,53 +917,37 @@ def write_visual_files(
         f.write("        '.' = Weak (0.10-0.39)                 | ' ' = Mismatch / Overhang\n")
         f.write("================================================================================\n\n")
 
-        if not alignments:
-            f.write("No alignments met the specified p-value cutoff.\n")
-        else:
-            for rank, res in enumerate(alignments, start=1):
-                f.write(
-                    f"--- Alignment #{rank} "
-                    f"------------------------------------------------------------\n"
-                )
-                f.write(
-                    f"Query  : {res.query.display_id} ({res.query_orientation}, "
-                    f"Len={res.query.length} bp, AC={res.query.accession})\n"
-                )
-                f.write(
-                    f"Target : {res.target.display_id} ({res.target_orientation}, "
-                    f"Len={res.target.length} bp, AC={res.target.accession})\n"
-                )
-                f.write(
-                    f"Stats  : Offset={res.best_offset:+d} | Overlap={res.overlap_len} bp | "
-                    f"Exact_IUPAC={res.exact_matches} | Mean_PCC={res.mean_pcc:.4f} | "
-                    f"Total_Score={res.total_score:.4f}\n"
-                )
-                f.write(
-                    f"Signif : P-value={res.p_value:.3e} | "
-                    f"Offset_Adj_P={res.offset_adj_p_value:.3e} | "
-                    f"FDR_Q-value={res.fdr_q_value:.3e}\n"
-                )
-                f.write("\n")
-                f.write(f"  {res.visual_block.replace(chr(10), chr(10) + '  ')}\n\n")
-                f.write(f"  Query Info  : {res.query.metadata_summary}\n")
-                f.write(f"  Target Info : {res.target.metadata_summary}\n\n")
+        for rank, res in enumerate(alignments, start=1):
+            _, _, _, v_block, exact_matches = get_alignment_visuals(res)
+            f.write(
+                f"--- Alignment #{rank} "
+                f"------------------------------------------------------------\n"
+            )
+            f.write(
+                f"Query  : {res.query.display_id} ({res.query_orientation}, "
+                f"Len={res.query.length} bp, AC={res.query.accession})\n"
+            )
+            f.write(
+                f"Target : {res.target.display_id} ({res.target_orientation}, "
+                f"Len={res.target.length} bp, AC={res.target.accession})\n"
+            )
+            f.write(
+                f"Stats  : Offset={res.best_offset:+d} | Overlap={res.overlap_len} bp | "
+                f"Exact_IUPAC={exact_matches} | Mean_PCC={res.mean_pcc:.4f} | "
+                f"Total_Score={res.total_score:.4f}\n"
+            )
+            f.write(
+                f"Signif : P-value={res.p_value:.3e} | "
+                f"Offset_Adj_P={res.offset_adj_p_value:.3e} | "
+                f"FDR_Q-value={res.fdr_q_value:.3e}\n"
+            )
+            f.write("\n")
+            f.write(f"  {v_block.replace(chr(10), chr(10) + '  ')}\n\n")
+            f.write(f"  Query Info  : {res.query.metadata_summary}\n")
+            f.write(f"  Target Info : {res.target.metadata_summary}\n\n")
     created.append(txt_path)
 
     if OPENPYXL_AVAILABLE:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Visual_Alignments"
-
-        header_fill = PatternFill("solid", fgColor="1F4E78")
-        header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-        body_font = Font(name="Calibri", size=10)
-        mono_font = Font(name="Courier New", size=10, bold=True)
-        sig_fill = PatternFill("solid", fgColor="E2EFDA")
-        thin_border = Border(
-            bottom=Side(style="thin", color="D9D9D9"),
-            right=Side(style="thin", color="E6E6E6"),
-        )
-
         vis_headers = [
             "Rank",
             "Query_Motif (Orient)",
@@ -936,62 +957,119 @@ def write_visual_files(
             "P_Value",
             "FDR_Q_Value",
             "Visual_Alignment (Monospace)",
-            "Query_Metadata_Retained",
-            "Target_Metadata_Retained",
+            "Query_Metadata",
+            "Target_Metadata",
         ]
-        ws.append(vis_headers)
-        for cell in ws[1]:
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        vis_widths = [8, 26, 26, 12, 11, 13, 13, 42, 36, 36]
+        use_streaming = len(alignments) > 10_000
+        num_chunks = max(1, math.ceil(len(alignments) / EXCEL_ROWS_PER_SHEET))
 
-        for rank, res in enumerate(alignments, start=1):
-            ws.append(
-                [
-                    rank,
-                    f"{res.query.display_id} ({res.query_orientation}, {res.query.length}bp)",
-                    f"{res.target.display_id} ({res.target_orientation}, {res.target.length}bp)",
-                    res.overlap_len,
-                    round(res.mean_pcc, 4),
-                    res.p_value,
-                    res.fdr_q_value,
-                    res.visual_block,
-                    res.query.metadata_summary[:32700],
-                    res.target.metadata_summary[:32700],
-                ]
+        if use_streaming:
+            wb = openpyxl.Workbook(write_only=True)
+            for chunk_idx in range(num_chunks):
+                start = chunk_idx * EXCEL_ROWS_PER_SHEET
+                end = min(len(alignments), start + EXCEL_ROWS_PER_SHEET)
+                sheet_name = (
+                    "Visual_Alignments"
+                    if num_chunks == 1
+                    else f"Visual_Alignments_{chunk_idx + 1}"
+                )
+                ws = wb.create_sheet(sheet_name)
+                for idx, w in enumerate(vis_widths, start=1):
+                    ws.column_dimensions[get_column_letter(idx)].width = w
+                ws.freeze_panes = "A2"
+                ws.auto_filter.ref = (
+                    f"A1:{get_column_letter(len(vis_headers))}{max(1, (end - start) + 1)}"
+                )
+                ws.append(vis_headers)
+                for rank_offset, res in enumerate(alignments[start:end], start=start + 1):
+                    _, _, _, v_block, _ = get_alignment_visuals(res)
+                    ws.append(
+                        [
+                            rank_offset,
+                            f"{res.query.display_id} ({res.query_orientation}, {res.query.length}bp)",
+                            f"{res.target.display_id} ({res.target_orientation}, {res.target.length}bp)",
+                            res.overlap_len,
+                            round(res.mean_pcc, 4),
+                            res.p_value,
+                            res.fdr_q_value,
+                            v_block,
+                            res.query.metadata_summary[:32700],
+                            res.target.metadata_summary[:32700],
+                        ]
+                    )
+            add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs, write_only=True)
+            wb.save(xlsx_path)
+        else:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Visual_Alignments"
+
+            header_fill = PatternFill("solid", fgColor="1F4E78")
+            header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+            body_font = Font(name="Calibri", size=10)
+            mono_font = Font(name="Courier New", size=10, bold=True)
+            sig_fill = PatternFill("solid", fgColor="E2EFDA")
+            thin_border = Border(
+                bottom=Side(style="thin", color="D9D9D9"),
+                right=Side(style="thin", color="E6E6E6"),
             )
 
-        max_styled_rows = min(len(alignments) + 1, 25001)
-        for r_idx in range(2, max_styled_rows + 1):
-            p_cell = ws.cell(row=r_idx, column=6)
-            is_sig = isinstance(p_cell.value, (int, float)) and p_cell.value <= 0.05
-            ws.row_dimensions[r_idx].height = 48
-            for c_idx in range(1, len(vis_headers) + 1):
-                cell = ws.cell(row=r_idx, column=c_idx)
-                cell.font = mono_font if c_idx == 8 else body_font
-                cell.alignment = Alignment(vertical="center", wrap_text=True)
-                cell.border = thin_border
-                if is_sig:
-                    cell.fill = sig_fill
-                if c_idx == 5:
-                    cell.number_format = "0.0000"
-                elif c_idx in (6, 7):
-                    cell.number_format = "0.00E+00"
+            ws.append(vis_headers)
+            for cell in ws[1]:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-        vis_widths = [8, 26, 26, 12, 11, 13, 13, 42, 36, 36]
-        for idx, w in enumerate(vis_widths, start=1):
-            ws.column_dimensions[get_column_letter(idx)].width = w
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(vis_headers))}{max(1, len(alignments) + 1)}"
+            for rank, res in enumerate(alignments, start=1):
+                _, _, _, v_block, _ = get_alignment_visuals(res)
+                ws.append(
+                    [
+                        rank,
+                        f"{res.query.display_id} ({res.query_orientation}, {res.query.length}bp)",
+                        f"{res.target.display_id} ({res.target_orientation}, {res.target.length}bp)",
+                        res.overlap_len,
+                        round(res.mean_pcc, 4),
+                        res.p_value,
+                        res.fdr_q_value,
+                        v_block,
+                        res.query.metadata_summary[:32700],
+                        res.target.metadata_summary[:32700],
+                    ]
+                )
 
-        add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs)
-        wb.save(xlsx_path)
+            for r_idx in range(2, len(alignments) + 2):
+                p_cell = ws.cell(row=r_idx, column=6)
+                is_sig = isinstance(p_cell.value, (int, float)) and p_cell.value <= 0.05
+                ws.row_dimensions[r_idx].height = 48
+                for c_idx in range(1, len(vis_headers) + 1):
+                    cell = ws.cell(row=r_idx, column=c_idx)
+                    cell.font = mono_font if c_idx == 8 else body_font
+                    cell.alignment = Alignment(vertical="center", wrap_text=True)
+                    cell.border = thin_border
+                    if is_sig:
+                        cell.fill = sig_fill
+                    if c_idx == 5:
+                        cell.number_format = "0.0000"
+                    elif c_idx in (6, 7):
+                        cell.number_format = "0.00E+00"
+
+            for idx, w in enumerate(vis_widths, start=1):
+                ws.column_dimensions[get_column_letter(idx)].width = w
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = (
+                f"A1:{get_column_letter(len(vis_headers))}{max(1, len(alignments) + 1)}"
+            )
+
+            add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs, write_only=False)
+            wb.save(xlsx_path)
+
         created.append(xlsx_path)
 
     return created
 
 
-def write_retained_input_files(
+def write_all_input_motifs_files(
     out_dir: Path,
     prefix: str,
     timestamp: str,
@@ -999,14 +1077,13 @@ def write_retained_input_files(
     file_header_lines: list[str],
     motifs: list[Motif],
 ) -> list[Path]:
-    """Write input_motifs_retained_<timestamp>.txt and .xlsx retaining all input file info."""
     created: list[Path] = []
-    txt_path = out_dir / f"{prefix}_input_motifs_retained_{timestamp}.txt"
-    xlsx_path = out_dir / f"{prefix}_input_motifs_retained_{timestamp}.xlsx"
+    txt_path = out_dir / f"{prefix}_input_motifs_all_{timestamp}.txt"
+    xlsx_path = out_dir / f"{prefix}_input_motifs_all_{timestamp}.xlsx"
 
     with open(txt_path, "w", encoding="utf-8") as f:
         f.write("================================================================================\n")
-        f.write("RETAINED INPUT MERGED TRANSFAC DATA & PARSED CONSENSUS SUMMARY\n")
+        f.write("ALL INPUT MERGED TRANSFAC DATA & PARSED CONSENSUS SUMMARY\n")
         f.write("================================================================================\n")
         for k, v in metadata_rows:
             f.write(f"{k:<30}: {v}\n")
@@ -1029,9 +1106,8 @@ def write_retained_input_files(
 
     if OPENPYXL_AVAILABLE:
         wb = openpyxl.Workbook()
-        # Rename default sheet to Run_Metadata, then reuse helper structure cleanly
         default_ws = wb.active
-        add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs)
+        add_excel_metadata_and_motifs_sheets(wb, metadata_rows, motifs, write_only=False)
         wb.remove(default_ws)
         wb.save(xlsx_path)
         created.append(xlsx_path)
@@ -1043,7 +1119,6 @@ def write_retained_input_files(
 # SUMMARY REPORT GENERATOR
 # ==============================================================================
 def _to_excel_safe(value: Any) -> Any:
-    """Keep numbers numeric for Excel, convert Paths/other types to safe strings."""
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     text = str(value)
@@ -1053,7 +1128,6 @@ def _to_excel_safe(value: Any) -> Any:
 
 
 def _normalize_kv(data: Any, default_label: str = "Path") -> list[tuple[str, Any]]:
-    """Convert a string, Path, list, or dict into clean (key, value) pairs."""
     if not data:
         return []
     if isinstance(data, dict):
@@ -1078,10 +1152,6 @@ def generate_summary_report(
     status: str = "SUCCESS",
     script_name: str | None = None,
 ) -> dict[str, Path]:
-    """
-    Generate timestamped .txt and .xlsx summary reports inside `output_dir`.
-    Returns a dictionary of created file paths: {'txt': Path(...), 'xlsx': Path(...)}.
-    """
     out_path = Path(output_dir).expanduser()
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -1148,7 +1218,7 @@ def generate_summary_report(
             f.write("\n")
 
         if table_headers and table_rows:
-            f.write("--- DETAILED TABLE " + "-" * 61 + "\n")
+            f.write("--- DETAILED TABLE (ALL MOTIFS) " + "-" * 48 + "\n")
             all_rows = [table_headers] + [[str(c) for c in r] for r in table_rows]
             col_widths = [
                 max(len(str(row[c])) if c < len(row) else 0 for row in all_rows)
@@ -1222,7 +1292,7 @@ def generate_summary_report(
         ws.column_dimensions["B"].width = 85
 
         if table_headers and table_rows:
-            ws_tbl = wb.create_sheet("Detailed_Table")
+            ws_tbl = wb.create_sheet("All_Motifs_Summary")
             ws_tbl.append([_to_excel_safe(h) for h in table_headers])
             for cell in ws_tbl[1]:
                 cell.fill = section_fill
@@ -1257,12 +1327,6 @@ def generate_summary_report(
 
 
 def get_user_parameters() -> argparse.Namespace:
-    """
-    Resolve parameters in priority order:
-      1. Command-line arguments
-      2. Direct in-script user inputs (DIRECT_* variables)
-      3. Interactive terminal prompts
-    """
     parser = argparse.ArgumentParser(
         description="Align all TFBS motifs (FWD and REV) from a merged TRANSFAC file."
     )
@@ -1272,13 +1336,6 @@ def get_user_parameters() -> argparse.Namespace:
         "-m", "--min-overlap", type=int, default=None, help="Minimum overlap length (default: 4)."
     )
     parser.add_argument(
-        "-p",
-        "--pval-cutoff",
-        type=float,
-        default=None,
-        help="Maximum p-value cutoff to save (default: 1.0 = save all).",
-    )
-    parser.add_argument(
         "--prefix", default=None, help="Output filename prefix (default: transfac)."
     )
     args = parser.parse_args()
@@ -1286,7 +1343,6 @@ def get_user_parameters() -> argparse.Namespace:
     cli_input_given = args.input is not None
     cli_output_given = args.output is not None
 
-    # Fallback to direct in-script inputs when CLI arguments are not provided
     if not args.input and DIRECT_INPUT_FILE.strip():
         args.input = DIRECT_INPUT_FILE.strip()
     if not args.output and DIRECT_OUTPUT_DIR.strip():
@@ -1294,9 +1350,6 @@ def get_user_parameters() -> argparse.Namespace:
 
     args.min_overlap = (
         args.min_overlap if args.min_overlap is not None else DIRECT_MIN_OVERLAP
-    )
-    args.pval_cutoff = (
-        args.pval_cutoff if args.pval_cutoff is not None else DIRECT_PVAL_CUTOFF
     )
     args.prefix = args.prefix if args.prefix is not None else DIRECT_PREFIX
 
@@ -1319,18 +1372,12 @@ def get_user_parameters() -> argparse.Namespace:
         args.output = input("Enter output directory pathway: ").strip()
         prompted_for_paths = True
 
-    # Prompt for optional settings only if running interactively without CLI/direct paths
     if prompted_for_paths and not (cli_input_given or cli_output_given) and sys.stdin.isatty():
         ov_raw = input(
             f"Enter minimum overlap length [Press Enter for default {args.min_overlap}]: "
         ).strip()
         if ov_raw:
             args.min_overlap = max(1, int(ov_raw))
-        pv_raw = input(
-            f"Enter max p-value cutoff [Press Enter for {args.pval_cutoff} = keep all]: "
-        ).strip()
-        if pv_raw:
-            args.pval_cutoff = float(pv_raw)
         pf_raw = input(
             f"Enter output filename prefix [Press Enter for '{args.prefix}']: "
         ).strip()
@@ -1358,7 +1405,7 @@ def main() -> None:
 
     print(f"[{script_name}] Reading merged TRANSFAC file: {input_path}")
     file_header_lines, motifs = parse_transfac_file(input_path)
-    print(f"Parsed {len(motifs)} motifs.")
+    print(f"Parsed {len(motifs)} motifs (ALL motifs kept).")
 
     if len(motifs) < 2:
         print("Error: At least 2 valid TRANSFAC motifs are required for pairwise alignment.")
@@ -1374,9 +1421,10 @@ def main() -> None:
     print("Building empirical DP null distribution for p-value calculation...")
     survival_tables = build_dp_survival_tables(motifs, max_overlap=max_len)
 
-    print("Aligning all motifs (Forward & Reverse-Complement) against all other motifs...")
-    all_alignments = align_all_motifs(motifs, args.min_overlap, survival_tables)
-    filtered_alignments = [r for r in all_alignments if r.p_value <= args.pval_cutoff]
+    print("Aligning ALL motifs (Forward & Reverse-Complement) against ALL other motifs...")
+    all_alignments, sig_p05, sig_fdr05 = align_all_motifs(
+        motifs, args.min_overlap, survival_tables
+    )
 
     metadata_rows = build_run_metadata_rows(
         script_name=script_name,
@@ -1384,50 +1432,66 @@ def main() -> None:
         output_dir=output_dir.resolve(),
         timestamp_pretty=timestamp_pretty,
         motif_count=len(motifs),
-        total_tested=len(all_alignments),
-        filtered_count=len(filtered_alignments),
+        total_alignments=len(all_alignments),
         min_overlap=args.min_overlap,
-        pval_cutoff=args.pval_cutoff,
         file_header_lines=file_header_lines,
     )
 
     created_files: list[Path] = []
     created_files.extend(
         write_summary_files(
-            output_dir, args.prefix, timestamp, metadata_rows, motifs, filtered_alignments
+            output_dir, args.prefix, timestamp, metadata_rows, motifs, all_alignments
         )
     )
     created_files.extend(
         write_visual_files(
-            output_dir, args.prefix, timestamp, metadata_rows, motifs, filtered_alignments
+            output_dir, args.prefix, timestamp, metadata_rows, motifs, all_alignments
         )
     )
     created_files.extend(
-        write_retained_input_files(
+        write_all_input_motifs_files(
             output_dir, args.prefix, timestamp, metadata_rows, file_header_lines, motifs
         )
     )
 
-    # Generate overall Summary Report (.txt and .xlsx)
-    sig_p05 = sum(1 for r in all_alignments if r.p_value <= 0.05)
-    sig_fdr05 = sum(1 for r in all_alignments if r.fdr_q_value <= 0.05)
-    top_preview = [
-        [
-            rank,
-            res.query.display_id,
-            res.query_orientation,
-            res.target.display_id,
-            res.overlap_len,
-            round(res.mean_pcc, 4),
-            f"{res.p_value:.3e}",
-            f"{res.fdr_q_value:.3e}",
-        ]
-        for rank, res in enumerate(filtered_alignments[:25], start=1)
-    ]
+    # Build per-motif summary covering ALL motifs (no filtering)
+    motif_align_counts: dict[int, int] = {m.index: 0 for m in motifs}
+    motif_best_hit: dict[int, AlignmentResult] = {}
+    for res in all_alignments:
+        q_idx = res.query.index
+        motif_align_counts[q_idx] += 1
+        if q_idx not in motif_best_hit:
+            motif_best_hit[q_idx] = res
+
+    all_motifs_table = []
+    for m in motifs:
+        best = motif_best_hit.get(m.index)
+        all_motifs_table.append(
+            [
+                m.index,
+                m.display_id,
+                m.accession,
+                m.length,
+                motif_align_counts[m.index],
+                best.target.display_id if best else "N/A",
+                best.query_orientation if best else "N/A",
+                round(best.mean_pcc, 4) if best else "N/A",
+                f"{best.p_value:.3e}" if best else "N/A",
+                f"{best.fdr_q_value:.3e}" if best else "N/A",
+            ]
+        )
+
     report_notes = [
-        "Top 25 alignments (by lowest P-Value) are previewed in Detailed_Table; "
-        "see the alignments_summary and alignments_visual files for all alignments."
+        "All motifs and all pairwise alignments (Forward & Reverse-Complement) are "
+        "kept with zero filtering applied.",
+        "Every motif is listed in All_Motifs_Summary below; complete pairwise alignment "
+        "scores and visual alignments are in the alignments_summary and alignments_visual files.",
     ]
+    if len(all_alignments) > EXCEL_ROWS_PER_SHEET:
+        report_notes.append(
+            f"Total alignments ({len(all_alignments):,}) exceeded 1,000,000 rows per Excel tab, "
+            "so Excel workbooks were automatically split across numbered tabs to keep every row."
+        )
     if not OPENPYXL_AVAILABLE:
         report_notes.append(
             "openpyxl was not installed, so Excel (.xlsx) companion files were skipped."
@@ -1440,28 +1504,29 @@ def main() -> None:
         input_paths={"Merged TRANSFAC Input File": input_path.resolve()},
         parameters={
             "Minimum Overlap (bp)": args.min_overlap,
-            "P-Value Cutoff": args.pval_cutoff,
+            "Filtering Applied": "None (All alignments kept)",
             "Output Prefix": args.prefix,
         },
         metrics={
-            "Total Motifs Parsed": len(motifs),
-            "Total Alignments Calculated": len(all_alignments),
-            f"Alignments Passing Cutoff (p <= {args.pval_cutoff})": len(filtered_alignments),
-            "Significant Alignments (P <= 0.05)": sig_p05,
-            "Significant Alignments (FDR <= 0.05)": sig_fdr05,
+            "Total Motifs Parsed & Aligned": len(motifs),
+            "Total Alignments Generated & Written": len(all_alignments),
+            "Alignments with P <= 0.05 (Informational)": sig_p05,
+            "Alignments with FDR <= 0.05 (Informational)": sig_fdr05,
         },
         output_files=created_files,
         table_headers=[
-            "Rank",
-            "Query_ID",
-            "Query_Orient",
-            "Target_ID",
-            "Overlap_bp",
-            "Mean_PCC",
-            "P_Value",
-            "FDR_Q_Value",
+            "Motif_Idx",
+            "Motif_ID",
+            "Accession",
+            "Len_bp",
+            "Alignments_Count",
+            "Top_Target_Hit",
+            "Top_Orient",
+            "Top_Mean_PCC",
+            "Top_P_Value",
+            "Top_FDR_Q_Value",
         ],
-        table_rows=top_preview,
+        table_rows=all_motifs_table,
         notes=report_notes,
         start_time=run_start_time,
         script_name=script_name,
@@ -1469,8 +1534,8 @@ def main() -> None:
     created_files.extend(summary_report_paths.values())
 
     print("\n=== Alignment Complete ===")
-    print(f"Total alignments calculated : {len(all_alignments)}")
-    print(f"Alignments written (p<={args.pval_cutoff}): {len(filtered_alignments)}")
+    print(f"Total motifs aligned  : {len(motifs)}")
+    print(f"Total alignments saved: {len(all_alignments)} (ALL kept)")
     print("Generated files:")
     for path in created_files:
         print(f"  - {path}")
